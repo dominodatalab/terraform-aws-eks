@@ -6,11 +6,15 @@ output "info" {
       security_group_id = EFS security group id.
     }
     netapp = The FSxN filesystem serving the cluster, selected by storage.netapp.active: svm
-             (name, management_ip, nfs_ip, creds_secret_arn), root_volume_name, filesystem
-             (id, security_group_id) and volume (name). root_volume_name is the SVM's root
+             (name, management_ip, nfs_ip, creds_secret_arn, readonly_creds_secret_arn),
+             root_volume_name, filesystem (id, security_group_id, management_ip,
+             creds_secret_arn) and volume (name). root_volume_name is the SVM's root
              volume as FSx creates it, which the volume importer needs and cannot derive from
-             the deployment name once more than one SVM exists. Null when netapp is not
-             deployed.
+             the deployment name once more than one SVM exists. svm.creds_secret_arn is the SVM's
+             vsadmin login, filesystem.creds_secret_arn is the filesystem's fsxadmin login (the
+             only one that can create an ONTAP account), and svm.readonly_creds_secret_arn holds
+             the password of the read-only domino-ontap-ro login, which this module generates and
+             stores but does not create on the SVM. Null when netapp is not deployed.
     netapp_additional = The same description, keyed by storage.netapp.additional key, for every
                         additional filesystem including the active one. Empty when none are
                         declared.

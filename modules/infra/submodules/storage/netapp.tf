@@ -52,20 +52,32 @@ resource "aws_security_group_rule" "netapp_outbound" {
 }
 
 locals {
+  # The read-only ONTAP login that lets the data plane agent read volume usage. Terraform only
+  # generates and stores its password, like the other two. It does not create the account: ONTAP
+  # accounts are not an AWS resource, so the trident-volume-importer creates it on the SVM using
+  # the filesystem's fsxadmin credentials.
+  netapp_readonly_user = "domino-ontap-ro"
+
+  # The kind of the read-only secret is "readonly", not "svm-readonly". The wait in
+  # terraform_data.wait_for_secrets matches a secret's name as a substring of the listing, so a
+  # secret named "<deploy_id>-netapp-ontap-svm-readonly" would satisfy the wait for
+  # "<deploy_id>-netapp-ontap-svm".
   netapp_base_components_user = local.deploy_netapp_base ? {
     filesystem = "fsxadmin"
     svm        = "vsadmin"
+    readonly   = local.netapp_readonly_user
   } : {}
 
-  # Composite keys ("<fs-key>-filesystem", "<fs-key>-svm") so that the secret naming below
-  # renders "<deploy_id>-netapp-ontap-<fs-key>-<kind>". That is the name the FSxN migration
-  # tooling discovers a filesystem's credentials by, and it stays inside the Trident IRSA
-  # policy's "<deploy_id>-netapp-ontap-*" wildcard so no IAM change is needed.
+  # Composite keys ("<fs-key>-filesystem", "<fs-key>-svm", "<fs-key>-readonly") so that the
+  # secret naming below renders "<deploy_id>-netapp-ontap-<fs-key>-<kind>". That is the name the
+  # FSxN migration tooling discovers a filesystem's credentials by, and it stays inside the
+  # Trident IRSA policy's "<deploy_id>-netapp-ontap-*" wildcard so no IAM change is needed.
   netapp_additional_components_user = {
     for pair in flatten([
       for k, v in local.netapp_additional : [
         { key = "${k}-filesystem", user = "fsxadmin" },
         { key = "${k}-svm", user = "vsadmin" },
+        { key = "${k}-readonly", user = local.netapp_readonly_user },
       ]
     ]) : pair.key => pair.user
   }
@@ -450,6 +462,8 @@ locals {
       management_ip    = one(aws_fsx_ontap_storage_virtual_machine.eks[0].endpoints[0].management[0].ip_addresses)
       nfs_ip           = one(aws_fsx_ontap_storage_virtual_machine.eks[0].endpoints[0].nfs[0].ip_addresses)
       creds_secret_arn = aws_secretsmanager_secret.netapp["svm"].arn
+      # The read-only login the data plane agent reads volume usage with. See netapp_readonly_user.
+      readonly_creds_secret_arn = aws_secretsmanager_secret.netapp["readonly"].arn
     }
     # FSx names an SVM's root volume after the SVM, with separators replaced: SVM
     # "<deploy_id>-svm-1" gets root volume "<deploy_id>_svm_1_root". Reported rather than left to
@@ -461,7 +475,14 @@ locals {
     # importer, which consumes the pre-import name, and the wrong one for anything reading the
     # live volume afterwards. Same caveat as volume.name below.
     root_volume_name = "${replace(aws_fsx_ontap_storage_virtual_machine.eks[0].name, "-", "_")}_root"
-    filesystem       = { id = aws_fsx_ontap_file_system.eks[0].id, security_group_id = aws_security_group.netapp[0].id }
+    # management_ip and creds_secret_arn are the filesystem's own management endpoint and its
+    # fsxadmin login, which is what creating an ONTAP account on the SVM needs (vsadmin cannot).
+    filesystem = {
+      id                = aws_fsx_ontap_file_system.eks[0].id
+      security_group_id = aws_security_group.netapp[0].id
+      management_ip     = one(aws_fsx_ontap_file_system.eks[0].endpoints[0].management[0].ip_addresses)
+      creds_secret_arn  = aws_secretsmanager_secret.netapp["filesystem"].arn
+    }
     volume = {
       name = var.storage.netapp.volume.create ? aws_fsx_ontap_volume.eks[0].name : replace("${var.deploy_id}_${var.storage.netapp.volume.name_suffix}", "/[^a-zA-z0-9_]/", "_")
     }
@@ -474,10 +495,17 @@ locals {
         management_ip    = one(aws_fsx_ontap_storage_virtual_machine.netapp_additional[k].endpoints[0].management[0].ip_addresses)
         nfs_ip           = one(aws_fsx_ontap_storage_virtual_machine.netapp_additional[k].endpoints[0].nfs[0].ip_addresses)
         creds_secret_arn = aws_secretsmanager_secret.netapp["${k}-svm"].arn
+        # See the base filesystem's equivalent above.
+        readonly_creds_secret_arn = aws_secretsmanager_secret.netapp["${k}-readonly"].arn
       }
       # See the base filesystem's equivalent above.
       root_volume_name = "${replace(aws_fsx_ontap_storage_virtual_machine.netapp_additional[k].name, "-", "_")}_root"
-      filesystem       = { id = aws_fsx_ontap_file_system.netapp_additional[k].id, security_group_id = aws_security_group.netapp_additional[k].id }
+      filesystem = {
+        id                = aws_fsx_ontap_file_system.netapp_additional[k].id
+        security_group_id = aws_security_group.netapp_additional[k].id
+        management_ip     = one(aws_fsx_ontap_file_system.netapp_additional[k].endpoints[0].management[0].ip_addresses)
+        creds_secret_arn  = aws_secretsmanager_secret.netapp["${k}-filesystem"].arn
+      }
       volume = {
         # Where Terraform does not create the volume, the migration tooling creates the
         # destination volume under the same name as the source it mirrors, so report that.
