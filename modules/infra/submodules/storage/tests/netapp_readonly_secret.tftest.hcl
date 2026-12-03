@@ -9,6 +9,13 @@
 # name that drifts out of the "<deploy_id>-netapp-ontap-*" wildcard of the Trident IRSA policies,
 # shows up as a Job that cannot start rather than as a plan error. These runs pin both.
 #
+# The read-only secret lives in its own resources (aws_secretsmanager_secret.netapp_readonly and
+# its siblings), not in aws_secretsmanager_secret.netapp. An instance added to that one defers the
+# read of data.aws_secretsmanager_secret_version.netapp_creds to apply time, because the data
+# source depends on terraform_data.wait_for_secrets, and that plans an update of fsx_admin_password
+# on every existing filesystem. A mocked plan has no existing state to show that, so these runs
+# pin the structure that avoids it: which keys each resource holds.
+#
 # plan only, and credential free by design: mock_provider only. Applying would run the local-exec
 # provisioners of terraform_data (they call the aws CLI), so nothing here applies. A secret's
 # name is configuration, not a computed value, so it is known at plan time and needs no mocking.
@@ -116,23 +123,43 @@ run "base_filesystem_has_filesystem_svm_and_readonly_secrets" {
   command = plan
 
   assert {
-    condition     = toset(keys(aws_secretsmanager_secret.netapp)) == toset(["filesystem", "svm", "readonly"])
-    error_message = "The base filesystem should have exactly a filesystem, an svm and a readonly secret."
+    condition     = toset(keys(aws_secretsmanager_secret.netapp)) == toset(["filesystem", "svm"])
+    error_message = "aws_secretsmanager_secret.netapp should hold only the filesystem and svm secrets: an instance added there defers the netapp_creds read and plans an fsx_admin_password update on every existing filesystem."
   }
 
   assert {
-    condition     = aws_secretsmanager_secret.netapp["readonly"].name == "test-deploy-netapp-ontap-readonly"
+    condition     = toset(keys(aws_secretsmanager_secret.netapp_readonly)) == toset(["readonly"])
+    error_message = "The base filesystem should have exactly one read-only secret, in its own resource."
+  }
+
+  assert {
+    condition     = aws_secretsmanager_secret.netapp_readonly["readonly"].name == "test-deploy-netapp-ontap-readonly"
     error_message = "The read-only secret should be named <deploy_id>-netapp-ontap-readonly, inside the Trident IRSA wildcard."
   }
 
   assert {
-    condition     = toset(keys(random_password.netapp)) == toset(["filesystem", "svm", "readonly"])
-    error_message = "Every secret should have its own generated password."
+    condition     = toset(keys(random_password.netapp)) == toset(["filesystem", "svm"]) && toset(keys(random_password.netapp_readonly)) == toset(["readonly"])
+    error_message = "Every secret should have its own generated password, the read-only one in its own resource."
   }
 
   assert {
-    condition     = toset(keys(aws_secretsmanager_secret_version.netapp)) == toset(["filesystem", "svm", "readonly"])
-    error_message = "Every secret should have a version holding its login."
+    condition = (
+      toset(keys(aws_secretsmanager_secret_version.netapp)) == toset(["filesystem", "svm"])
+      && toset(keys(aws_secretsmanager_secret_version.netapp_readonly)) == toset(["readonly"])
+    )
+    error_message = "Every secret should have a version holding its login, the read-only one in its own resource."
+  }
+
+  # The read-only secret is never read back in Terraform, so it must not join the wait: the wait
+  # is what the netapp_creds read depends on.
+  assert {
+    condition     = toset(keys(terraform_data.wait_for_secrets)) == toset(["filesystem", "svm"])
+    error_message = "terraform_data.wait_for_secrets should cover only the secrets Terraform reads back."
+  }
+
+  assert {
+    condition     = toset(keys(terraform_data.secrets_cleanup)) == toset(["filesystem", "svm", "readonly"])
+    error_message = "Every secret, the read-only one included, should have its leftovers cleaned up before it is created."
   }
 }
 
@@ -177,10 +204,26 @@ run "no_secret_name_contains_another_secrets_name" {
     }
   }
 
+  # Across both resources: the clash to guard is "svm" against "svm-readonly", and those live in
+  # different resources. The count keeps the check from passing on an empty list.
+  assert {
+    condition = length(concat(
+      [for s in aws_secretsmanager_secret.netapp : s.name],
+      [for s in aws_secretsmanager_secret.netapp_readonly : s.name],
+    )) == 6
+    error_message = "The base and the additional filesystem should have six secrets between them."
+  }
+
   assert {
     condition = alltrue(flatten([
-      for a in aws_secretsmanager_secret.netapp : [
-        for b in aws_secretsmanager_secret.netapp : a.name == b.name || !strcontains(b.name, a.name)
+      for a in concat(
+        [for s in aws_secretsmanager_secret.netapp : s.name],
+        [for s in aws_secretsmanager_secret.netapp_readonly : s.name],
+        ) : [
+        for b in concat(
+          [for s in aws_secretsmanager_secret.netapp : s.name],
+          [for s in aws_secretsmanager_secret.netapp_readonly : s.name],
+        ) : a == b || !strcontains(b, a)
       ]
     ]))
     error_message = "A secret's name must not contain another secret's name: wait_for_secrets matches names as substrings."
@@ -227,14 +270,19 @@ run "additional_filesystem_has_its_own_three_secrets" {
 
   assert {
     condition = toset(keys(aws_secretsmanager_secret.netapp)) == toset([
-      "filesystem", "svm", "readonly",
-      "1-filesystem", "1-svm", "1-readonly",
+      "filesystem", "svm",
+      "1-filesystem", "1-svm",
     ])
-    error_message = "The base filesystem and the additional filesystem '1' should each have a filesystem, an svm and a readonly secret."
+    error_message = "The base filesystem and the additional filesystem '1' should each have a filesystem and an svm secret in aws_secretsmanager_secret.netapp."
   }
 
   assert {
-    condition     = aws_secretsmanager_secret.netapp["1-readonly"].name == "test-deploy-netapp-ontap-1-readonly"
+    condition     = toset(keys(aws_secretsmanager_secret.netapp_readonly)) == toset(["readonly", "1-readonly"])
+    error_message = "The base filesystem and the additional filesystem '1' should each have a read-only secret, in its own resource."
+  }
+
+  assert {
+    condition     = aws_secretsmanager_secret.netapp_readonly["1-readonly"].name == "test-deploy-netapp-ontap-1-readonly"
     error_message = "The additional filesystem's read-only secret should be named <deploy_id>-netapp-ontap-<key>-readonly."
   }
 }
@@ -279,7 +327,10 @@ run "retiring_the_base_filesystem_removes_only_its_secrets" {
   }
 
   assert {
-    condition     = toset(keys(aws_secretsmanager_secret.netapp)) == toset(["1-filesystem", "1-svm", "1-readonly"])
+    condition = (
+      toset(keys(aws_secretsmanager_secret.netapp)) == toset(["1-filesystem", "1-svm"])
+      && toset(keys(aws_secretsmanager_secret.netapp_readonly)) == toset(["1-readonly"])
+    )
     error_message = "With the base filesystem retired only the additional filesystem's three secrets should remain."
   }
 }
