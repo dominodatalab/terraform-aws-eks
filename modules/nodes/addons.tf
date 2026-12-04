@@ -20,7 +20,8 @@ data "aws_eks_addon_version" "default" {
 }
 
 locals {
-  post_compute_addons = setintersection(var.eks_info.cluster.addons, ["coredns", "aws-ebs-csi-driver", "eks-pod-identity-agent"])
+  # Add-ons whose pods need nodes to become ACTIVE. Everything else is created before the node groups.
+  post_compute_addons = setintersection(var.eks_info.cluster.addons, ["coredns", "aws-ebs-csi-driver", "eks-pod-identity-agent", "metrics-server"])
   pre_compute_addons  = setsubtract(var.eks_info.cluster.addons, local.post_compute_addons)
 
   is_pod_sb = length(var.network_info.subnets.pod) > 0
@@ -50,9 +51,22 @@ locals {
     }
   }
 
+  # The EKS metrics-server add-on replaces Domino's metrics-server Helm release (metrics_server.install in the agent
+  # config). The add-on listens on 10251 by default; 4443 is the port the node security group opens to the cluster
+  # API for the metrics APIService (ingress_cluster_4443 in modules/eks/main.tf). containerPort needs add-on
+  # v0.8.1-eksbuild.1 or later. The node selector matches coredns: it is on both the platform and the karpenter node
+  # groups, so the pods can schedule before Karpenter brings up the platform nodes.
+  metrics_server_configuration_values = {
+    containerPort = 4443
+    nodeSelector = {
+      "dominodatalab.com/calico-controlplane" = "true"
+    }
+  }
+
   addons_config_values = {
-    vpc-cni = local.vpc_cni_configuration_values
-    coredns = local.coredns_configuration_values
+    vpc-cni        = local.vpc_cni_configuration_values
+    coredns        = local.coredns_configuration_values
+    metrics-server = local.metrics_server_configuration_values
   }
 
   addons_config_values_json = { for k, v in local.addons_config_values : k => jsonencode(v) }

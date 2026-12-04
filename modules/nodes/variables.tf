@@ -64,7 +64,7 @@ variable "network_info" {
 variable "eks_info" {
   description = <<EOF
     cluster = {
-      addons            = List of addons
+      addons            = List of addons. Adding metrics-server replaces the metrics-server Helm release; set metrics_server.install to false in the agent config.
       specs             = Cluster spes. {
         name                      = Cluster name.
         endpoint                  = Cluster endpont.
