@@ -22,7 +22,7 @@ variable "eks" {
       groups   = list(string)
     }
     master_role_names  = IAM role names to be added as masters in eks.
-    cluster_addons     = EKS cluster addons.
+    cluster_addons     = EKS cluster addons. Adding metrics-server replaces the metrics-server Helm release; set metrics_server.install to false in the agent config.
     vpc_cni            = Configuration for AWS VPC CNI
     ssm_log_group_name = CloudWatch log group to send the SSM session logs to.
     identity_providers = Configuration for IDP(Identity Provider).
